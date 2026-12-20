@@ -1,4 +1,4 @@
-name: Build APK
+name: Build Play Store AAB
 on: [push, workflow_dispatch]
 
 jobs:
@@ -18,17 +18,18 @@ jobs:
       - name: Generate Gradle wrapper
         run: gradle wrapper --gradle-version 8.4
 
-      # Optional: your own keystore (GitHub Secret KEYSTORE_BASE64).
-      # Without it, release APK is signed with debug key.
+      # Play Store needs YOUR keystore (debug key is rejected).
+      # Secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
       - name: Decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: KEYSTORE_BASE64 secret missing. Play Store needs a real signing key."
+            exit 1
           fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
 
-      # Extra R8 rules (pdfbox-android / pdfium need these)
       - name: Create extra R8 rules
         run: |
           cat > "$RUNNER_TEMP/extra-rules.pro" << 'EOF'
@@ -40,9 +41,9 @@ jobs:
           -keep class com.shockwave.pdfium.** { *; }
           EOF
 
-      # Size reduction without editing build.gradle:
-      # R8 minify + resource shrink, only en/hi languages, 64-bit (arm64) only
-      - name: Create size optimization script
+      # AAB: no ABI splits needed (Play delivers the right ABI per device).
+      # Both 32-bit and 64-bit kept so older phones are not excluded.
+      - name: Create build script
         run: |
           cat > "$RUNNER_TEMP/size.gradle" << 'EOF'
           allprojects { proj ->
@@ -54,13 +55,8 @@ jobs:
                 defaultConfig {
                   resConfigs 'en', 'hi'
                   buildConfigField 'String', 'GROQ_API_KEY', '"' + (System.getenv('GROQ_API_KEY') ?: '') + '"'
-                }
-                splits {
-                  abi {
-                    enable true
-                    reset()
-                    include 'arm64-v8a'
-                    universalApk false
+                  ndk {
+                    abiFilters 'armeabi-v7a', 'arm64-v8a'
                   }
                 }
                 buildTypes {
@@ -72,23 +68,19 @@ jobs:
                 }
               }
               def ksPath = System.getenv('KS_FILE')
-              def release = proj.android.buildTypes.getByName('release')
-              if (ksPath && new File(ksPath).exists()) {
-                def ci = proj.android.signingConfigs.create('ci')
-                ci.storeFile = new File(ksPath)
-                ci.storePassword = System.getenv('KS_PASS')
-                ci.keyAlias = System.getenv('KEY_ALIAS')
-                ci.keyPassword = System.getenv('KEY_PASS')
-                release.signingConfig = ci
-              } else {
-                release.signingConfig = proj.android.signingConfigs.getByName('debug')
+              if (!ksPath || !new File(ksPath).exists()) {
+                throw new GradleException('Release keystore not found')
               }
+              def ci = proj.android.signingConfigs.create('ci')
+              ci.storeFile = new File(ksPath)
+              ci.storePassword = System.getenv('KS_PASS')
+              ci.keyAlias = System.getenv('KEY_ALIAS')
+              ci.keyPassword = System.getenv('KEY_PASS')
+              proj.android.buildTypes.getByName('release').signingConfig = ci
             }
           }
           EOF
 
-      # Your build.gradle has minifyEnabled false, which overrides the init script.
-      # Turn minify + resource shrinking on directly in the file (CI copy only).
       - name: Enable minify and resource shrinking
         run: |
           for f in app/build.gradle app/build.gradle.kts; do
@@ -96,9 +88,9 @@ jobs:
             sed -i -E 's/minifyEnabled[[:space:]]+false/minifyEnabled true\n            shrinkResources true/' "$f"
             sed -i -E 's/isMinifyEnabled[[:space:]]*=[[:space:]]*false/isMinifyEnabled = true\n            isShrinkResources = true/' "$f"
           done
-          grep -n -i "minify\|shrink" app/build.gradle* || true
+          grep -n -i "minify\|shrink\|versionCode\|versionName\|targetSdk" app/build.gradle* || true
 
-      - name: Build release APK
+      - name: Build release AAB + APK
         env:
           KS_FILE: ${{ runner.temp }}/release.jks
           KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -106,13 +98,22 @@ jobs:
           KEY_PASS: ${{ secrets.KEY_PASSWORD }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           EXTRA_PRO: ${{ runner.temp }}/extra-rules.pro
-        run: ./gradlew assembleRelease -I "$RUNNER_TEMP/size.gradle" --stacktrace
+        run: ./gradlew bundleRelease assembleRelease -I "$RUNNER_TEMP/size.gradle" --stacktrace
 
-      - name: Show APK sizes
-        run: ls -lh app/build/outputs/apk/release/*.apk
+      - name: Show output sizes
+        run: |
+          ls -lh app/build/outputs/bundle/release/*.aab
+          ls -lh app/build/outputs/apk/release/*.apk
 
-      - name: Upload APK
+      - name: Upload AAB (for Play Store)
         uses: actions/upload-artifact@v4
         with:
-          name: app-release
+          name: app-release-aab
+          path: app/build/outputs/bundle/release/*.aab
+
+      - name: Upload APK (for testing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
           path: app/build/outputs/apk/release/*.apk
+          
