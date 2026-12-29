@@ -485,6 +485,26 @@ public class PdfViewerActivity extends AppCompatActivity {
 
     // Smart Fallback Method: Agar ad ready hai toh dikhao, warna direct feature run karo
     private void triggerAiWithAd(Runnable onActionAllowed) {
+        // AI/Cloud features send data online, so ask once before the first use
+        android.content.SharedPreferences prefs = getSharedPreferences("privacy", MODE_PRIVATE);
+        if (prefs.getBoolean("online_consent", false)) {
+            showAdThenRun(onActionAllowed);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Enable smart features")
+                .setMessage("AI features send the needed document text to our AI partner, Groq. "
+                        + "Edit PDF uploads the file to our server, and we don't store it.\n\n"
+                        + "Other documents are not sent by these features.")
+                .setPositiveButton("Continue", (d, w) -> {
+                    prefs.edit().putBoolean("online_consent", true).apply();
+                    showAdThenRun(onActionAllowed);
+                })
+                .setNegativeButton("Not now", null)
+                .show();
+    }
+
+    private void showAdThenRun(Runnable onActionAllowed) {
         if (!rewardedReady) {
             // Ad available nahi hai, toh user ko block kiye bina direct feature run kar do
             Toast.makeText(this, "Ad not available, opening feature directly...", Toast.LENGTH_SHORT).show();
